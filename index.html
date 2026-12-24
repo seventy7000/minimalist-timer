@@ -42,7 +42,7 @@
       text-align: center;
       width: 100%;
       max-width: 400px;
-      padding: 45px 36px;
+      padding: 45px clamp(18px, 8vw, 36px);
       border-radius: 24px;
       background: var(--card-bg);
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
@@ -59,12 +59,16 @@
     }
 
     .timer-display {
-      font-size: 6.5rem;
+      font-size: clamp(3.5rem, 21vw, 6.5rem);
       font-weight: 200;
       line-height: 1.1;
       margin-bottom: 16px;
       font-variant-numeric: tabular-nums;
       color: var(--accent);
+    }
+
+    .timer-display.long {
+      font-size: clamp(2.75rem, 16vw, 5.5rem);
     }
 
     .status-label {
@@ -82,7 +86,7 @@
     }
 
     button {
-      padding: 12px 26px;
+      padding: 12px clamp(14px, 5vw, 26px);
       border: 1.5px solid var(--accent);
       background: transparent;
       color: var(--accent);
@@ -142,6 +146,14 @@
       border-color: var(--accent);
     }
 
+    .privacy-link {
+      display: inline-block;
+      margin-top: 24px;
+      padding: 8px;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
     .progress-bar {
       height: 4px;
       background: var(--surface);
@@ -176,19 +188,21 @@
 
   <div class="settings">
     <div class="input-group">
-      <label>Work (min)</label>
-      <input type="number" id="workInput" value="40" min="1">
+      <label for="workInput">Work (min)</label>
+      <input type="number" id="workInput" value="40" min="1" max="999" inputmode="numeric">
     </div>
     <div class="input-group">
-      <label>Break (min)</label>
-      <input type="number" id="breakInput" value="20" min="1">
+      <label for="breakInput">Break (min)</label>
+      <input type="number" id="breakInput" value="20" min="1" max="999" inputmode="numeric">
     </div>
   </div>
+  <a class="privacy-link" href="./privacy.html">Privacy Policy</a>
 </div>
 
 <script>
   let timerInterval = null;
   let timeLeft = 0; // in seconds
+  let phaseTotal = 0; // full length of the current phase, in seconds
   let endTime = null; // timestamp in ms
   let isWorkMode = true;
   let isRunning = false;
@@ -203,6 +217,7 @@
   const progressFill = document.getElementById('progress-fill');
 
   let audioCtx = null;
+  let wakeLock = null;
 
   function initAudio() {
     if (!audioCtx) {
@@ -239,9 +254,55 @@
     }, 600);
   }
 
+  const STORAGE_KEY = 'minimalist-timer';
+
+  function saveState() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        work: workInput.value,
+        break: breakInput.value,
+        isWorkMode, isRunning, timeLeft, phaseTotal, endTime
+      }));
+    } catch (err) {
+      // Storage unavailable: the timer still works, it just won't be remembered
+    }
+  }
+
+  // Keep the screen on while running, because Android silences the alarm once the screen is off
+  async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || wakeLock || !isRunning || document.hidden) return;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (!isRunning || wakeLock) {
+        lock.release();
+        return;
+      }
+      wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (wakeLock === lock) wakeLock = null;
+      });
+    } catch (err) {
+      // Refused, for example in battery saver mode
+    }
+  }
+
+  function releaseWakeLock() {
+    if (wakeLock) wakeLock.release();
+    wakeLock = null;
+  }
+
+  function clampMinutes(input) {
+    const mins = parseInt(input.value, 10);
+    return Math.min(999, Math.max(1, mins || 1));
+  }
+
   function getModeDuration() {
-    const mins = parseInt(isWorkMode ? workInput.value : breakInput.value, 10) || 1;
-    return mins * 60;
+    return clampMinutes(isWorkMode ? workInput : breakInput) * 60;
+  }
+
+  function resetPhase() {
+    phaseTotal = getModeDuration();
+    timeLeft = phaseTotal;
   }
 
   function updateDisplay() {
@@ -250,74 +311,118 @@
     const secs = safeTime % 60;
     const formatted = `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
     display.textContent = formatted;
+    display.classList.toggle('long', mins >= 100);
     document.title = isRunning ? `${formatted} - Minimalist Timer` : 'Minimalist Timer';
 
-    const total = getModeDuration();
-    const percent = total > 0 ? Math.min(100, Math.max(0, ((total - safeTime) / total) * 100)) : 0;
+    const percent = phaseTotal > 0 ? Math.min(100, Math.max(0, ((phaseTotal - safeTime) / phaseTotal) * 100)) : 0;
     progressFill.style.width = `${percent}%`;
   }
 
-  function switchMode() {
-    isWorkMode = !isWorkMode;
-    timeLeft = getModeDuration();
-    endTime = Date.now() + timeLeft * 1000;
-    statusLabel.textContent = isWorkMode ? "Working..." : "Break Time";
-    updateDisplay();
-    playAlarm();
+  function updateControls() {
+    startBtn.disabled = isRunning;
+    pauseBtn.disabled = !isRunning;
+    if (isRunning) {
+      statusLabel.textContent = isWorkMode ? "Working..." : "Break Time";
+    }
   }
 
   function tick() {
     if (!isRunning || !endTime) return;
-    const remainingMs = endTime - Date.now();
-    timeLeft = Math.ceil(remainingMs / 1000);
 
-    if (timeLeft <= 0) {
-      switchMode();
-    } else {
-      updateDisplay();
+    let switched = false;
+    // Loop so that phases which ended while the phone was asleep are all accounted for
+    while (Date.now() >= endTime) {
+      isWorkMode = !isWorkMode;
+      phaseTotal = getModeDuration();
+      endTime += phaseTotal * 1000;
+      switched = true;
     }
+    timeLeft = Math.ceil((endTime - Date.now()) / 1000);
+    updateDisplay();
+
+    if (switched) {
+      updateControls();
+      saveState();
+      playAlarm();
+      if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 400]);
+    }
+  }
+
+  function run() {
+    isRunning = true;
+    updateControls();
+    updateDisplay();
+    saveState();
+    requestWakeLock();
+
+    // Check every 250ms against real system clock (Date.now)
+    timerInterval = setInterval(tick, 250);
   }
 
   function startTimer() {
     if (isRunning) return;
 
     initAudio();
-    if (timeLeft <= 0) {
-      timeLeft = getModeDuration();
-    }
-
-    isRunning = true;
+    if (timeLeft <= 0) resetPhase();
     endTime = Date.now() + timeLeft * 1000;
-    statusLabel.textContent = isWorkMode ? "Working..." : "Break Time";
-    startBtn.disabled = true;
-    pauseBtn.disabled = false;
-    updateDisplay();
-
-    // Check every 250ms against real system clock (Date.now)
-    timerInterval = setInterval(tick, 250);
+    run();
   }
 
-  function pauseTimer() {
-    if (isRunning && endTime) {
-      timeLeft = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
-    }
+  function haltTimer() {
     isRunning = false;
     endTime = null;
     clearInterval(timerInterval);
-    startBtn.disabled = false;
-    pauseBtn.disabled = true;
+    releaseWakeLock();
+    updateControls();
+  }
+
+  function pauseTimer() {
+    if (!isRunning) return;
+    timeLeft = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+    haltTimer();
+    statusLabel.textContent = "Paused";
     updateDisplay();
+    saveState();
   }
 
   function stopTimer() {
-    pauseTimer();
-    isRunning = false;
+    haltTimer();
     isWorkMode = true;
-    timeLeft = 0;
-    endTime = null;
+    resetPhase();
     statusLabel.textContent = "Ready to start";
     updateDisplay();
-    progressFill.style.width = '0%';
+    saveState();
+  }
+
+  function restoreState() {
+    let saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    } catch (err) {
+      // Unreadable: start fresh
+    }
+    if (saved) {
+      workInput.value = saved.work;
+      breakInput.value = saved.break;
+      workInput.value = clampMinutes(workInput);
+      breakInput.value = clampMinutes(breakInput);
+    }
+    resetPhase();
+    if (!saved) return;
+
+    if (saved.isRunning && saved.endTime > Date.now()) {
+      // Android closed the app mid-phase: carry on where the clock really is
+      isWorkMode = saved.isWorkMode;
+      phaseTotal = saved.phaseTotal;
+      endTime = saved.endTime;
+      timeLeft = Math.ceil((endTime - Date.now()) / 1000);
+      run();
+    } else if (!saved.isRunning && saved.timeLeft > 0 && saved.timeLeft < saved.phaseTotal) {
+      isWorkMode = saved.isWorkMode;
+      phaseTotal = saved.phaseTotal;
+      timeLeft = saved.timeLeft;
+      statusLabel.textContent = "Paused";
+    }
   }
 
   startBtn.addEventListener('click', startTimer);
@@ -328,18 +433,23 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && isRunning) {
       tick();
+      requestWakeLock();
     }
   });
 
   [workInput, breakInput].forEach(input => {
     input.addEventListener('change', () => {
-      if (!isRunning) {
-        timeLeft = getModeDuration();
+      input.value = clampMinutes(input);
+      // A new length applies from the next phase; never wipe a phase already in progress
+      if (!isRunning && timeLeft === phaseTotal) {
+        resetPhase();
         updateDisplay();
       }
+      saveState();
     });
   });
 
+  restoreState();
   updateDisplay();
 
   // Register Service Worker for PWA / PWABuilder
